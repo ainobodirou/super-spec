@@ -1,0 +1,23 @@
+{
+  "name": "super-spec",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": ["*.ts", "*.test.mjs", "specs/*.schema.json", "specs/schema.json", "skills/"],
+  "scripts": {
+    "test": "node --test *.test.mjs"
+  },
+  "pi": {
+    "extensions": ["./spec-update.ts"],
+    "skills": ["./skills"]
+  },
+  "dependencies": {
+    "@earendil-works/pi-schema": "1.10.0",
+    "yaml": "2.9.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}

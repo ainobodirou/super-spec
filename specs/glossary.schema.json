@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Super-spec project glossary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["terms"],
+  "properties": {
+    "terms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["term", "meaning", "banned_synonyms"],
+        "properties": {
+          "term": { "$ref": "#/$defs/text" },
+          "meaning": { "$ref": "#/$defs/text" },
+          "banned_synonyms": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/text" } }
+        }
+      }
+    }
+  },
+  "$defs": { "text": { "type": "string", "pattern": "\\S" } }
+}
