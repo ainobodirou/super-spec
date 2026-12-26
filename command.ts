@@ -1,5 +1,10 @@
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { inspectFlow, listFlows, removeFlow, update } from './update.ts';
+import { deleteTaskPlan, loadTaskPlan } from './task-update.ts';
+import { validateTaskPlanShape } from './task-plan.ts';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import YAML from 'yaml';
 
 type Entry = Record<string, any>;
 
@@ -102,4 +107,77 @@ export async function runSpec(pi: ExtensionAPI, args: string, ctx: ExtensionComm
       await fresh.sendUserMessage(prompt, { expandPromptTemplates: true });
     },
   });
+}
+
+async function plans(cwd: string): Promise<{ flow: string; status: string }[]> {
+  const dir = join(cwd, 'plans');
+  const stat = await lstat(dir).catch(error => error.code === 'ENOENT' ? undefined : Promise.reject(error));
+  if (!stat) return [];
+  if (!stat.isDirectory()) throw new Error('plans must be a directory');
+  const rows: { flow: string; status: string }[] = [];
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith('.yaml')) continue;
+    try {
+      const plan = YAML.parse(await readFile(join(dir, name), 'utf8'), { maxAliasCount: 0 });
+      validateTaskPlanShape(plan);
+      rows.push({ flow: name.slice(0, -5), status: plan.status });
+    } catch { rows.push({ flow: name.slice(0, -5), status: 'invalid' }); }
+  }
+  return rows.sort((a, b) => a.flow.localeCompare(b.flow));
+}
+
+function taskPlanMarkdown(plan: Entry) {
+  const task = (entry: Entry) => [`## ${entry.id} — ${entry.title}`, entry.description,
+    `**Sources:** ${(entry.source_links ?? []).join(', ')}`, `**Status:** ${entry.status}`,
+    ...(entry.dependencies?.length ? [`**Dependencies:** ${entry.dependencies.join(', ')}`] : []),
+    '### Acceptance criteria', ...entry.acceptance_criteria.map((criterion: Entry) => `- ${criterion.id}: ${criterion.description}`),
+    '### Verification', ...entry.verification.map((verification: Entry) => `- ${verification.id}: ${verification.test_file} — ${verification.test_name} (${verification.status})`)].join('\n\n');
+  return [`# Task plan — ${plan.flow}`, `**Status:** ${plan.status}`, ...plan.tasks.map(task)].join('\n\n');
+}
+
+export async function runPlan(pi: ExtensionAPI, args: string, ctx: ExtensionCommandContext) {
+  if (!ctx.isIdle()) return ctx.ui.notify('Wait for the current turn before running /plan.', 'warning');
+  const arg = args.trim();
+  const remove = /^remove\s+(.+)$/.exec(arg);
+  const review = /^review\s+(.+)$/.exec(arg);
+  try {
+    if (arg === 'list') {
+      const rows = await plans(ctx.cwd);
+      return ctx.ui.notify(rows.map(row => `${row.flow} — ${row.status}`).join('\n') || 'No plans found in plans/.', 'info');
+    }
+    if (remove) {
+      const flow = remove[1];
+      await loadTaskPlan(ctx.cwd, flow);
+      if (await ctx.ui.confirm('Delete task plan?', `Delete plans/${flow}.yaml? The spec is unchanged.`)) {
+        await deleteTaskPlan(ctx.cwd, flow);
+        return ctx.ui.notify(`Deleted plans/${flow}.yaml.`, 'info');
+      }
+      return ctx.ui.notify('Deletion cancelled.', 'info');
+    }
+    if (review) {
+      const plan = await loadTaskPlan(ctx.cwd, review[1]);
+      return ctx.ui.notify(taskPlanMarkdown(plan), 'info');
+    }
+    let flow = arg;
+    if (!flow) {
+      const existing = await plans(ctx.cwd);
+      const choices = existing.map(row => `plan:${row.flow} — ${row.status}`);
+      const specs = await listFlows(ctx.cwd);
+      const available = specs.filter(row => !row.endsWith(' — invalid or unreadable')).map(row => row.split(' — ')[0])
+        .filter(name => !existing.some(row => row.flow === name));
+      if (!choices.length && !available.length) return ctx.ui.notify('No specs discoverable.', 'warning');
+      if (!ctx.hasUI) return ctx.ui.notify([...existing.map(row => `plan ${row.flow} — ${row.status}`), ...available.map(name => `start new plan: ${name}`)].join('\n'), 'info');
+      const selected = await ctx.ui.select('Choose a task plan', [...choices, ...available.map(name => `new:${name}`)]);
+      if (!selected) return;
+      flow = selected.slice(selected.indexOf(':') + 1).split(' — ')[0];
+    }
+    const spec = await inspectFlow(ctx.cwd, flow);
+    if (!spec) return ctx.ui.notify(`No such flow: ${flow}`, 'error');
+    if (spec.status !== 'approved') return ctx.ui.notify(`Spec ${flow} must be approved before task planning.`, 'warning');
+    const plan = await loadTaskPlan(ctx.cwd, flow);
+    ctx.ui.notify(`Plan ${flow} — ${plan.status}`, 'info');
+    await pi.sendUserMessage(`/skill:task-planning specs/${flow}.yaml`, { expandPromptTemplates: true });
+  } catch (error) {
+    ctx.ui.notify(`Cannot open plan: ${(error as Error).message}`, 'error');
+  }
 }

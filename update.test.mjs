@@ -24,6 +24,14 @@ function project(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+test('direct writes to task-plan documents are blocked', async t => {
+  const root = project(t);
+  for (const path of ['plans/notes.yaml', 'plans/notes.yml', join(root, 'plans/notes.yaml')]) {
+    assert.equal(await blocksWrite(path, root), true);
+  }
+  assert.equal(await blocksWrite('plans/readme.md', root), false);
+});
+
 async function fixture(t) {
   const root = project(t);
   const run = (section, action, value, extra = {}, confirm = unexpected) =>

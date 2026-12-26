@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { runSpec } from './command.ts';
+import { runPlan, runSpec } from './command.ts';
 import { update, inspectFlow } from './update.ts';
+import { updateTaskPlan } from './task-update.ts';
+import YAML from 'yaml';
 
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'spec-route-'));
@@ -140,4 +142,48 @@ test('one persisted flow: resume every part, stop at filled, review in replaceme
   assert.deepEqual(await invoke(), ['transcript: notes — approved\nSave a note\n\nRead specs/notes.yaml for implementation and testing. The approved spec is read-only.']);
   assert.deepEqual(await invoke('all'), ['notes — approved']);
   assert.deepEqual(readdirSync(join(cwd, 'specs')).sort(), ['.ids.json', 'notes.yaml']);
+});
+
+const planSpec = { flow: 'notes', status: 'approved', happy_path: [{ id: 'HP-1', step: 'Save note', source: 'human' }],
+  requirements: [{ id: 'BR-1', text: 'Persist notes', links: ['HP-1'], source: 'human' }],
+  failure_cases: [{ id: 'FC-1', case: 'Blank note', links: ['BR-1'], source: 'human' }],
+  components: [{ id: 'C-1', name: 'Store', requirements: [{ id: 'CR-1', text: 'Save note', links: ['BR-1'], source: 'human' }] }],
+  interfaces: [{ id: 'I-1', component: 'C-1', signature: 'save(note)', preconditions: [], postconditions: [], errors: [], links: ['BR-1'], source: 'human' }], terms: [], open_questions: [] };
+
+function planProject(t, status = 'approved') {
+  const cwd = mkdtempSync(join(tmpdir(), 'plan-route-'));
+  mkdirSync(join(cwd, 'specs'));
+  writeFileSync(join(cwd, 'specs/notes.yaml'), YAML.stringify({ ...planSpec, status }));
+  writeFileSync(join(cwd, 'specs/.ids.json'), '{"notes":{"HP":1,"BR":1,"FC":1,"C":1,"CR":1,"I":1}}\n');
+  writeFileSync(join(cwd, 'glossary.yaml'), 'terms: []\n');
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const calls = [];
+  const invoke = async (args, choice = 'plan:notes — incomplete') => {
+    calls.length = 0;
+    await runPlan({ sendUserMessage: async (prompt, options) => { assert.deepEqual(options, { expandPromptTemplates: true }); calls.push(`send: ${prompt}`); } }, args,
+      { cwd, mode: 'rpc', hasUI: true, isIdle: () => true,
+        ui: { notify: text => calls.push(text), confirm: async () => true, select: async () => choice } });
+    return [...calls];
+  };
+  const create = () => updateTaskPlan(cwd, 'notes', 'add', { title: 'Save note', description: 'Persist valid notes and reject blank ones.',
+    source_links: ['CR-1', 'I-1', 'FC-1'], acceptance_criteria: [{ description: 'Valid notes persist.' }],
+    verification: [{ criteria: [1], test_file: 'test/notes.test.ts', test_name: 'saves notes', command: 'npm test -- test/notes.test.ts', status: 'planned' }], status: 'planned' });
+  return { invoke, create };
+}
+
+test('/plan refuses unapproved specs', async t => {
+  const { invoke } = planProject(t, 'filled');
+  assert.deepEqual(await invoke('notes'), ['Spec notes must be approved before task planning.']);
+});
+
+test('/plan lists, selects, reviews, and removes persisted task plans', async t => {
+  const { invoke, create } = planProject(t);
+  assert.deepEqual(await invoke('list'), ['No plans found in plans/.']);
+  await create();
+  assert.deepEqual(await invoke('list'), ['notes — incomplete']);
+  const selected = await invoke('');
+  assert.deepEqual(selected, ['Plan notes — incomplete', 'send: /skill:task-planning specs/notes.yaml']);
+  assert.match((await invoke('review notes'))[0], /^# Task plan — notes\n\n\*\*Status:\*\* incomplete/);
+  assert.deepEqual(await invoke('remove notes'), ['Deleted plans/notes.yaml.']);
+  assert.deepEqual(await invoke('list'), ['No plans found in plans/.']);
 });

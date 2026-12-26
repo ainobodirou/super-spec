@@ -2,8 +2,10 @@ import { Type } from '@earendil-works/pi-ai';
 import { getMarkdownTheme, withFileMutationQueue, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Markdown, Text } from '@earendil-works/pi-tui';
 import { join } from 'node:path';
+import YAML from 'yaml';
 import { blocksWrite, inspectFlow, sections, update } from './update.ts';
-import { overviewType, runSpec } from './command.ts';
+import { deleteTaskPlan, reviewTaskPlan, setTaskPlanStatus, updateTaskPlan } from './task-update.ts';
+import { overviewType, runPlan, runSpec } from './command.ts';
 import { issueMarkdown, specMarkdown } from './markdown.ts';
 
 const mutation = {
@@ -31,6 +33,11 @@ export default function (pi: ExtensionAPI) {
   pi.registerEntryRenderer<string>(overviewType, entry => new Text(entry.data ?? '', 1, 0));
   pi.registerEntryRenderer<string>(previewType, entry => new Markdown(entry.data ?? '', 1, 0, getMarkdownTheme()));
 
+  pi.registerCommand('plan', {
+    description: '/plan [flow] to create or resume a task plan; /plan list; /plan remove <flow>; /plan review <flow>',
+    handler: (args, ctx) => runPlan(pi, args, ctx),
+  });
+
   pi.registerCommand('spec', {
     description: '/spec <flow> to start, resume or review; /spec list; /spec remove <flow> to delete',
     getArgumentCompletions: prefix => [
@@ -48,10 +55,53 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName !== 'write' && event.toolName !== 'edit') return;
     try {
       if (!await blocksWrite(event.input.path as string, ctx.cwd)) return;
-      return { block: true, reason: 'Use spec_update for specs and glossary. Schemas and ID history are protected.' };
+      return { block: true, reason: 'Use spec_update for specs and glossary, and task_update for task plans. Managed documents are protected.' };
     } catch {
       return { block: true, reason: 'Cannot verify write destination.' };
     }
+  });
+
+  pi.registerTool({
+    name: 'task_update', label: 'Update task plan', executionMode: 'sequential',
+    description: 'Create or edit one derived implementation task at a time. Add assigns task, criterion, and verification IDs automatically; verification criteria are 1-based indexes into acceptance_criteria. Review validates the complete plan and asks the human to approve, reject, or request edits. Delete requires human confirmation.',
+    parameters: Type.Object({
+      flow: Type.String(), action: Type.String({ enum: ['add', 'update', 'remove', 'review', 'delete'] }),
+      id: Type.Optional(Type.String()), task: Type.Optional(Type.Unknown()),
+    }, { additionalProperties: false }),
+    async execute(_id, input, signal, _onUpdate, ctx) {
+      const spec = await inspectFlow(ctx.cwd, input.flow);
+      if (!spec) throw new Error('Spec does not exist');
+      if (spec.status !== 'approved') {
+        if (!ctx.hasUI || !await ctx.ui.confirm('Plan against unapproved spec?', `${input.flow} is ${spec.status}. Continue anyway?`, { signal })) {
+          return result('No task-plan change saved.');
+        }
+      }
+      return withFileMutationQueue(join(ctx.cwd, 'plans', `${input.flow}.yaml`), async () => {
+        if (input.action === 'delete') {
+          if (!ctx.hasUI || !await ctx.ui.confirm('Delete task plan?', `Delete plans/${input.flow}.yaml? The spec is unchanged.`, { signal })) return result('Deletion cancelled.');
+          await deleteTaskPlan(ctx.cwd, input.flow);
+          return result(`Deleted plans/${input.flow}.yaml.`);
+        }
+        if (input.action === 'review') {
+          const { plan } = await reviewTaskPlan(ctx.cwd, input.flow);
+          const preview = '```yaml\n' + YAML.stringify(plan).trimEnd() + '\n```';
+          if (!ctx.hasUI) return result(preview);
+          const decision = await ctx.ui.select('Review task plan', ['Approve', 'Reject', 'Edit'], { signal, blockedKind: 'permission' });
+          if (decision === 'Approve') {
+            await setTaskPlanStatus(ctx.cwd, input.flow, 'complete');
+            return result(`${preview}\n\nApproved: plan status is complete.`);
+          }
+          await setTaskPlanStatus(ctx.cwd, input.flow, 'incomplete');
+          if (decision === 'Edit') {
+            const edits = await ctx.ui.input('What should change?', undefined, { signal });
+            return result(`${preview}\n\nPlan remains incomplete. User edits: ${edits?.trim() || 'none provided'}`);
+          }
+          return result(`${preview}\n\nPlan remains incomplete.`);
+        }
+        const changed = await updateTaskPlan(ctx.cwd, input.flow, input.action as 'add' | 'update' | 'remove', input.task as Record<string, any>, input.id);
+        return result(`${input.action === 'remove' ? 'Removed' : 'Saved'} ${typeof changed.changed === 'string' ? changed.changed : changed.changed.id}. Plan status: incomplete.`);
+      });
+    },
   });
 
   pi.registerTool({

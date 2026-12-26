@@ -69,8 +69,11 @@ async function save(path: string, text: string) {
 }
 
 function protectedPath(path: string) {
-  return basename(path).toLowerCase() === 'glossary.yaml' ||
-    (basename(dirname(path)).toLowerCase() === 'specs' && /^(?:.*\.ya?ml|(?:glossary\.)?schema\.json|\.ids\.json|\.spec-lock)$/i.test(basename(path)));
+  const file = basename(path);
+  const directory = basename(dirname(path)).toLowerCase();
+  return file.toLowerCase() === 'glossary.yaml' ||
+    (directory === 'specs' && /^(?:.*\.ya?ml|(?:glossary\.)?schema\.json|\.ids\.json|\.spec-lock)$/i.test(file)) ||
+    (directory === 'plans' && /.*\.ya?ml$/i.test(file));
 }
 
 export async function blocksWrite(raw: string, cwd: string) {
